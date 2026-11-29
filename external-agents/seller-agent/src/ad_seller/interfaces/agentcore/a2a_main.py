@@ -135,6 +135,17 @@ _a2a_server = A2AServer(agent_factory=agent_factory, host="0.0.0.0", port=_A2A_P
 app = _a2a_server.to_fastapi_app(app_kwargs={"lifespan": lifespan})
 
 
+@app.get("/ping")
+async def ping() -> dict[str, str]:
+    """AgentCore health check on the A2A port.
+
+    Strands' A2AServer serves no /ping, and AgentCore runtime platform V2 fails
+    the runtime when GET /ping is not 200. Same body as bedrock_agentcore's
+    build_a2a_app (PingStatus.HEALTHY).
+    """
+    return {"status": "Healthy"}
+
+
 if __name__ == "__main__":
     import uvicorn
 
