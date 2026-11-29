@@ -51,10 +51,6 @@
 # CrewAI-only source patches. Set AAMP_PROTOCOL=http for the legacy path.
 : "${AAMP_PROTOCOL:=a2a}"
 : "${AGENTCORE_A2A_PORT:=9000}"
-# AgentCore runtime platform used when an AAMP runtime fails its health check
-# and is re-issued by _aamp_wait_runtime_ready. The toolkit sends none, so the
-# service chooses; V2 fails the health check on these images while V1 is READY.
-: "${AAMP_RUNTIME_PLATFORM:=V1}"
 
 # Longest runtime name that still lets `agentcore launch` enable observability.
 # --------------------------------------------------------------------------
@@ -699,109 +695,33 @@ JSON
     fi
 }
 
-# Build the update-agent-runtime payload that re-issues a runtime on platform V1.
+# Report an AAMP runtime's real status once.
 # --------------------------------------------------------------------------
-# Reads a get-agent-runtime JSON document on stdin and prints the
-# --cli-input-json document on stdout. UpdateAgentRuntime REPLACES the whole
-# configuration, so every configurable field is echoed back (environment
-# variables, authorizer, lifecycle, protocol, ...) and only platformVersion is
-# changed. Empty values are dropped because the API rejects them. Split out so
-# the payload can be checked offline against a saved get-agent-runtime response.
-_aamp_runtime_v1_payload() {
-    jq --arg p "${AAMP_RUNTIME_PLATFORM}" '{agentRuntimeId, agentRuntimeArtifact, roleArn, networkConfiguration,
-        protocolConfiguration, environmentVariables, lifecycleConfiguration, requestHeaderConfiguration,
-        metadataConfiguration, filesystemConfigurations, capacityProviderConfiguration, authorizerConfiguration,
-        description}
-      | with_entries(select(.value != null and .value != "" and .value != [] and .value != {}))
-      | .platformVersion = $p'
-}
-
-# Poll one runtime until it is READY or has failed. Prints the final status
-# ("" when the API could not be read). Bounded: $2 polls, 10 seconds apart.
-_aamp_poll_runtime_status() {
-    local runtime_id="$1"
-    local max_polls="${2:-60}"
-    local status="" i
-    for ((i = 0; i < max_polls; i++)); do
-        status=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
-            --agent-runtime-id "$runtime_id" --query status --output text 2>/dev/null | tr -d '[:space:]') || status=""
-        case "$status" in
-            READY|CREATE_FAILED|UPDATE_FAILED|DELETE_FAILED|"") break ;;
-        esac
-        sleep 10
-    done
-    printf '%s' "$status"
-}
-
-# Gate an AAMP runtime on its real status and repair a health-check failure.
-# --------------------------------------------------------------------------
-# WHY: the starter toolkit returns before the runtime is READY ("Endpoint is
-# taking longer than 120 seconds to be ready") and deploy.sh still exits 0, so
-# a runtime that failed its health check used to be reported as deployed. The
-# toolkit creates the A2A runtimes without a platformVersion; accounts the
-# service places on platform V2 fail the health check (CREATE_FAILED or
-# UPDATE_FAILED) with the same image that is READY on V1, and re-issuing the
-# identical configuration with platformVersion V1 makes it READY in about 30s.
-#
-# Waits up to ~10 minutes for READY. On *_FAILED it re-issues the runtime via
-# update-agent-runtime (full configuration echoed back, platformVersion V1) and
-# waits again. Additive only: always returns 0, so the caller's exit code and
-# control flow are exactly what they were without the gate; the outcome is logged.
-_aamp_wait_runtime_ready() {
+# The starter toolkit returns before the runtime is READY ("Endpoint is taking
+# longer than 120 seconds to be ready") and deploy.sh still exits 0, so a
+# runtime that failed its health check used to be logged as deployed. One
+# get-agent-runtime call, no waiting, no retry: the outcome is logged and the
+# deploy continues exactly as before. Always returns 0.
+_aamp_report_runtime_status() {
     local label="$1"
     local runtime_arn="$2"
     [ -n "$runtime_arn" ] || return 0
     local runtime_id="${runtime_arn##*/}"
-    local status
-    print_status "   Waiting for the $label runtime to report READY (up to 10 min)..."
-    status=$(_aamp_poll_runtime_status "$runtime_id" 60)
+    local status reason
+    status=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
+        --agent-runtime-id "$runtime_id" --query status --output text 2>/dev/null | tr -d '[:space:]') || status=""
     case "$status" in
         READY)
-            print_success "   ✅ $label runtime is READY"
-            return 0 ;;
-        CREATE_FAILED|UPDATE_FAILED) ;;
+            print_success "   $label runtime is READY" ;;
+        CREATE_FAILED|UPDATE_FAILED)
+            reason=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
+                --agent-runtime-id "$runtime_id" --query failureReason --output text 2>/dev/null | tr -d '\n') || reason=""
+            print_warning "   $label runtime is $status: ${reason:-no failureReason returned}. Continuing without it." ;;
         "")
-            print_warning "   ⚠  Could not read the $label runtime status ($runtime_id); continuing as before."
-            return 0 ;;
+            print_warning "   Could not read the $label runtime status ($runtime_id)." ;;
         *)
-            print_warning "   ⚠  $label runtime is still $status after 10 min; continuing as before."
-            return 0 ;;
+            print_status "   $label runtime is $status (not READY yet); continuing." ;;
     esac
-    local reason
-    reason=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
-        --agent-runtime-id "$runtime_id" --query failureReason --output text 2>/dev/null | tr -d '\n') || reason=""
-    print_warning "   ⚠  $label runtime is $status: ${reason:-no failureReason returned}"
-    if ! command -v jq >/dev/null 2>&1; then
-        print_warning "      jq is not installed; cannot re-issue the runtime on platform ${AAMP_RUNTIME_PLATFORM}. Leaving it as is."
-        return 0
-    fi
-    local tmp_get tmp_update
-    tmp_get=$(mktemp) && tmp_update=$(mktemp) || return 0
-    if ! aws_cmd bedrock-agentcore-control get-agent-runtime --agent-runtime-id "$runtime_id" \
-            --output json > "$tmp_get" 2>/dev/null \
-       || ! _aamp_runtime_v1_payload < "$tmp_get" > "$tmp_update" 2>/dev/null \
-       || ! [ -s "$tmp_update" ]; then
-        print_warning "      Could not build the update payload for $runtime_id. Leaving it as is."
-        rm -f "$tmp_get" "$tmp_update"
-        return 0
-    fi
-    print_status "   Re-issuing the $label runtime on platform ${AAMP_RUNTIME_PLATFORM} (same image and configuration)..."
-    local update_out
-    if ! update_out=$(aws_cmd bedrock-agentcore-control update-agent-runtime --cli-input-json "file://$tmp_update" \
-            --query "[status,agentRuntimeVersion]" --output text 2>&1); then
-        print_warning "      update-agent-runtime failed for $runtime_id: ${update_out}"
-        print_warning "      Leaving it as is."
-        rm -f "$tmp_get" "$tmp_update"
-        return 0
-    fi
-    rm -f "$tmp_get" "$tmp_update"
-    print_status "      update-agent-runtime accepted: ${update_out}"
-    status=$(_aamp_poll_runtime_status "$runtime_id" 36)
-    if [ "$status" = "READY" ]; then
-        print_success "   ✅ $label runtime is READY on platform ${AAMP_RUNTIME_PLATFORM}"
-    else
-        print_warning "   ⚠  $label runtime is ${status:-unreadable} after the platform ${AAMP_RUNTIME_PLATFORM} re-issue; continuing as before."
-    fi
     return 0
 }
 
@@ -1154,9 +1074,7 @@ REOF
         fi
         if [ -n "$seller_http_runtime_arn" ]; then
             print_status "   HTTP Runtime ARN: $seller_http_runtime_arn"
-            # The toolkit does not wait for READY; gate on the real status and
-            # re-issue on platform V1 if the health check failed (see helper).
-            _aamp_wait_runtime_ready "seller" "$seller_http_runtime_arn"
+            _aamp_report_runtime_status "seller" "$seller_http_runtime_arn"
         else
             print_warning "   Could not determine seller HTTP runtime ARN from .bedrock_agentcore.yaml"
         fi
@@ -1233,7 +1151,7 @@ REOF
 
         if [ -n "$buyer_runtime_arn" ]; then
             print_status "   Runtime ARN: $buyer_runtime_arn"
-            _aamp_wait_runtime_ready "buyer" "$buyer_runtime_arn"
+            _aamp_report_runtime_status "buyer" "$buyer_runtime_arn"
         else
             print_warning "   Could not determine buyer runtime ARN from .bedrock_agentcore.yaml"
         fi
