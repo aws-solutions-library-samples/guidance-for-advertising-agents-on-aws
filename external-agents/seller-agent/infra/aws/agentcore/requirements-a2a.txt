@@ -13,8 +13,8 @@
 # module under src/ imports it). ad_seller/__init__.py imports _telemetry_shim as
 # its first statement, so the telemetry opt-out env vars are set before crewai
 # loads. Adds ~71 transitive packages (chromadb, onnxruntime, tokenizers, numpy).
-bedrock-agentcore
-strands-agents[a2a]
+bedrock-agentcore==1.28.0
+strands-agents[a2a]==1.68.0
 strands-agents-tools
 crewai>=1.14.0,<2.0.0
 # crewai replaces warnings.warn at import with a wrapper that does not accept

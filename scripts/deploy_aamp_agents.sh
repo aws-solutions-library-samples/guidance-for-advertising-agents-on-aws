@@ -695,6 +695,36 @@ JSON
     fi
 }
 
+# Report an AAMP runtime's real status once.
+# --------------------------------------------------------------------------
+# The starter toolkit returns before the runtime is READY ("Endpoint is taking
+# longer than 120 seconds to be ready") and deploy.sh still exits 0, so a
+# runtime that failed its health check used to be logged as deployed. One
+# get-agent-runtime call, no waiting, no retry: the outcome is logged and the
+# deploy continues exactly as before. Always returns 0.
+_aamp_report_runtime_status() {
+    local label="$1"
+    local runtime_arn="$2"
+    [ -n "$runtime_arn" ] || return 0
+    local runtime_id="${runtime_arn##*/}"
+    local status reason
+    status=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
+        --agent-runtime-id "$runtime_id" --query status --output text 2>/dev/null | tr -d '[:space:]') || status=""
+    case "$status" in
+        READY)
+            print_success "   $label runtime is READY" ;;
+        CREATE_FAILED|UPDATE_FAILED)
+            reason=$(aws_cmd bedrock-agentcore-control get-agent-runtime \
+                --agent-runtime-id "$runtime_id" --query failureReason --output text 2>/dev/null | tr -d '\n') || reason=""
+            print_warning "   $label runtime is $status: ${reason:-no failureReason returned}. Continuing without it." ;;
+        "")
+            print_warning "   Could not read the $label runtime status ($runtime_id)." ;;
+        *)
+            print_status "   $label runtime is $status (not READY yet); continuing." ;;
+    esac
+    return 0
+}
+
 deploy_aamp_agents() {
     print_step "Step 9: Deploying AAMP agents (IAB buyer & seller)..."
 
@@ -1044,6 +1074,7 @@ REOF
         fi
         if [ -n "$seller_http_runtime_arn" ]; then
             print_status "   HTTP Runtime ARN: $seller_http_runtime_arn"
+            _aamp_report_runtime_status "seller" "$seller_http_runtime_arn"
         else
             print_warning "   Could not determine seller HTTP runtime ARN from .bedrock_agentcore.yaml"
         fi
@@ -1120,6 +1151,7 @@ REOF
 
         if [ -n "$buyer_runtime_arn" ]; then
             print_status "   Runtime ARN: $buyer_runtime_arn"
+            _aamp_report_runtime_status "buyer" "$buyer_runtime_arn"
         else
             print_warning "   Could not determine buyer runtime ARN from .bedrock_agentcore.yaml"
         fi
