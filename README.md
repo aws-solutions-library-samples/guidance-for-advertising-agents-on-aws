@@ -45,7 +45,7 @@
 >
 > - **Access from AI desktop apps (optional)** — a new opt-in Phase 13 deploys an MCP Gateway that exposes the agents as tools to Amazon Quick Suite, Kiro, and Claude Desktop. Add `--deploy-quick-gateway`. See [`docs/QUICK_SETUP_GUIDE.md`](docs/QUICK_SETUP_GUIDE.md).
 > - **Quick Suite skill definitions** — ready-made guided flows for media planning and deal negotiation, under [`quick-skill/`](quick-skill/).
-> - **Federated sign-in (optional)** — SSO through any OIDC provider registered in the Cognito user pool (Okta, Microsoft Entra ID, Ping, or your own), alongside email and password. Entirely configuration-driven, with no identity provider details in application code. See [`docs/SSO_SETUP_GUIDE.md`](docs/SSO_SETUP_GUIDE.md).
+> - **Federated sign-in (optional)**: sign-in with SSO through any OIDC provider (Okta, Microsoft Entra ID, Ping, or your own), alongside email and password. The deploy registers the provider in the Cognito user pool from `--sso-*` flags, and no identity provider details are in the application code. See [`docs/SSO_SETUP_GUIDE.md`](docs/SSO_SETUP_GUIDE.md).
 > - **Agent instruction versioning** — append-only version snapshots with a version dropdown in the agent editor. Selecting a version loads it; saving publishes a new version rather than rewinding.
 > - **AdCP reference agents, deployable end to end (optional)** — a new opt-in **Phase 9** deploys a complete AdCP 3.1 ecosystem from [`external-agents/adcp/`](external-agents/adcp/): a reference **buyer** (with its own React UI, on two runtimes — HTTP for the UI, A2A for other agents), a reference **seller**, and a reference **governance** agent that mints KMS-signed intent tokens. Add `--deploy-adcp`. The buyer is wired into `CampaignAgent`, replacing the removed AdCP MCP Gateway with peer-to-peer AdCP over A2A and MCP rather than flattened gateway tool calls. See [AdCP Reference Agents](#10-adcp-reference-agents-optional).
 > - **External agents decoupled from AgentCore** — hosting, wire protocol, and authentication are now independent (`agent_hosting` / `agent_protocol` / `agent_endpoint`), so an external agent can be a non-AgentCore endpoint and authentication no longer determines the invocation path.
@@ -102,7 +102,7 @@ This guidance provides an agentic solution that delivers:
 - **Real-Time Creative Generation**: Amazon Nova Canvas integration for dynamic image creation
 - **UI-Generated Visualizations**: Automatic detection and rendering of visualization-worthy data from agent responses (allocations, timelines, metrics, channels, and more)
 - **Access from AI Desktop Apps (Optional)**: An MCP Gateway exposes the agents as tools to **Amazon Quick Suite** (web and desktop), **Kiro** and **Claude Desktop**, so business users can reach the agents from where they already work — no AWS CLI, no terminal. Ships with ready-made Quick Suite **skill definitions** for guided media planning and deal negotiation flows
-- **Federated Sign-In (Optional)**: The UI supports SSO through any OIDC identity provider registered in the Cognito user pool (Okta, Microsoft Entra ID, Ping, or your own), alongside the default email and password sign-in. Entirely configuration-driven — no identity provider details in the application code
+- **Federated Sign-In (Optional)**: Sign-in with SSO through any OIDC identity provider (Okta, Microsoft Entra ID, Ping, or your own), alongside the default email and password sign-in. The deploy script registers the provider in the Cognito user pool from `--sso-*` flags, so no identity provider details are in the application code
 
 ### Architecture
 
@@ -123,7 +123,7 @@ This guidance provides an agentic solution that delivers:
 - **Invocation Notification Hook**: Optionally configure any agent to fire a webhook notification (fire-and-forget, no response awaited) to an external endpoint every time it's invoked with a real user prompt — useful for driving an external display, log sink, or workflow trigger
 - **Quick MCP Gateway (Optional)**: An AgentCore MCP Gateway fronting a single Lambda target, exposing four tools — `list_agents`, `get_agent_schema`, `invoke_agent` and `get_agent_conversation`. Inbound auth is a Cognito JWT authorizer scoped to one app client. Long-running orchestrator calls fall back to an async polling pattern so MCP clients are never left waiting on a timeout (see [Quick MCP Gateway](#11-quick-mcp-gateway-optional))
 - **Quick Suite Skills**: Uploadable skill definitions in [`quick-skill/`](quick-skill/) that drive guided demo flows — a full platform skill, a media planning assistant with an RFP response flow, and a 3-step AAMP deal negotiation walkthrough
-- **Cognito Federated Identity (Optional)**: OIDC federation on the existing user pool, with the identity provider name and hosted-UI domain supplied at deploy time rather than compiled in (see [Enabling SSO](#12-enabling-sso-optional))
+- **Cognito Federated Identity (Optional)**: An OIDC identity provider and a hosted UI domain on the existing user pool, created by the core stack from deploy-time settings. The browser signs in through the hosted UI with the authorization code flow, PKCE and state (see [Enabling SSO](#12-enabling-sso-optional))
 
 ### Cost 
 
@@ -150,11 +150,11 @@ The AgentCore deployment model provides cost advantages through:
 - **Quick MCP Gateway (Phase 13)** adds a gateway priced per API call — `InvokeTool` at $5 per
   million and gateway operations such as `ListTools` and health checks — plus one Lambda. With
   four tools, no semantic-search indexing, and demo-scale usage, this is cents per month.
-- **Federated sign-in (SSO)** creates **no new AWS resources at all**. It uses the Cognito user
-  pool the stack already has, and a Cognito prefix hosted-UI domain carries no charge. Federated
-  users do count toward Cognito monthly-active-user pricing, which has a smaller free tier for
-  OIDC and SAML users than for native user-pool users — still $0 at demo scale, but worth knowing
-  if you scale the number of sign-ins.
+- **Federated sign-in (SSO)** adds an OIDC identity provider and a hosted UI prefix domain to the
+  Cognito user pool the stack already has. Neither has a charge. The client secret lives in a
+  Secrets Manager secret you create, at $0.40 per month. Federated users count toward Cognito
+  monthly-active-user pricing, which has a smaller free tier for OIDC and SAML users than for
+  native user-pool users: $0 at demo scale, and worth knowing if you scale the number of sign-ins.
 - **Quick Suite skills** are markdown files uploaded through the Quick UI. No AWS cost.
 
 _We recommend creating a [Budget](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html) through [AWS Cost Explorer](https://aws.amazon.com/aws-cost-management/aws-cost-explorer/) to help manage costs. This estimate reflects the AWS services and configuration in the current architecture; you are encouraged to review newer AWS services or features that may offer more cost-effective ways to run this workload and to apply them as optimizations. The repository maintainers periodically update this Guidance to reflect updated best practices. For full details, refer to the pricing webpage for each AWS service used in this Guidance._
@@ -178,7 +178,7 @@ The following table provides a sample cost breakdown for deploying this Guidance
 | AWS WAF | Web ACL with AWS common managed rule set fronting the CloudFront distribution | $6.00 |
 | Amazon CloudWatch | AgentCore observability — logs, metrics, and traces | $5.00 |
 | AWS CloudFront | Global content delivery for the demo interface | $0.50 |
-| Amazon Cognito | User Pool + Identity Pool for authentication, the hosted-UI prefix domain (no charge), and — when SSO is enabled — OIDC federated sign-in. Within free tier at demo scale. Note that federated OIDC/SAML monthly active users have a smaller free tier than native user-pool users | $0.00 |
+| Amazon Cognito | User Pool + Identity Pool for authentication and, when SSO is on, an OIDC identity provider and a hosted UI prefix domain (neither has a charge). Within free tier at demo scale. Note that federated OIDC/SAML monthly active users have a smaller free tier than native user-pool users | $0.00 |
 | AWS Systems Manager | Parameter Store standard parameters for runtime config, plus a `SecureString` holding the Quick Gateway app-client secret (AWS-managed key, no charge). Additional authenticated connections (bearer-token notification hooks, A2A credential providers) add SSM SecureString / Secrets Manager charges — see the Invocation Notification Hook cost note | $0.00 |
 | **Total** | Includes all three optional capabilities at demo scale. Skipping Phase 9 brings this to ~$371.41; skipping both Phase 9 and Phase 13 brings it to ~$371.31 | **~$373.86** |
 
@@ -1481,41 +1481,50 @@ aws cognito-idp admin-create-user \
 ### 12. Enabling SSO (Optional)
 
   The UI signs users in with a Cognito email and password by default. It can also offer
-  **federated sign-in** through any OIDC identity provider registered in the Cognito user pool —
-  Okta, Microsoft Entra ID, Ping, or your own.
+  **sign-in with SSO** through any OIDC identity provider: Okta, Microsoft Entra ID, Ping, or
+  your own.
 
-  This is **configuration-driven**. Nothing about your identity provider is hardcoded in the
-  application. Pass the provider name at deploy time and the UI renders an SSO button; omit it
-  and the login page is unchanged.
+  The core stack sets SSO up from deploy flags. It registers the identity provider in the user
+  pool, adds a hosted UI domain (or uses the one the pool already has, such as the Quick MCP
+  Gateway's), and lists the provider and the site URLs on the app client. The UI configuration
+  (Phase 11) reads the result from the stack, so the login page shows the SSO button only while
+  SSO is on. The browser uses the authorization code flow with PKCE and state, and the client
+  secret stays in Secrets Manager, read only by CloudFormation.
+
+  After the core stack (Phase 2), and in the final summary, every deploy prints what the identity
+  provider needs: the user pool ID, the hosted UI domain and the redirect URI. Register a client
+  in the provider with that redirect URI, store its client secret in Secrets Manager, then turn
+  SSO on for the deployed stack:
 
   ```bash
-  # Deploy with SSO enabled
-  scripts/deploy-ecosystem.sh \
-    --stack-prefix <PREFIX> --unique-id <UID> --region <REGION> --profile <PROFILE> \
+  ./scripts/deploy-ecosystem.sh --sso-only \
+    --stack-prefix <PREFIX> --region <REGION> --profile <PROFILE> \
     --sso-provider <IDP_NAME> \
-    --sso-label "Sign in with SSO"
-
-  # Or just regenerate the UI config on an existing stack (Phase 11)
-  scripts/deploy-ecosystem.sh --resume-at 11 \
-    --stack-prefix <PREFIX> --unique-id <UID> --region <REGION> --profile <PROFILE> \
-    --sso-provider <IDP_NAME>
+    --sso-issuer <ISSUER_URL> \
+    --sso-client-id <CLIENT_ID> \
+    --sso-client-secret-name <SECRET_NAME>
   ```
 
-  | Flag | Purpose |
-  | --- | --- |
-  | `--sso-provider NAME` | Identity provider name **exactly as registered in Cognito** (e.g. `OktaOIDC`, `AzureAD`) |
-  | `--sso-label LABEL` | Button text (default: `Sign in with SSO`) |
+  `--sso-only` updates only the core stack, then rebuilds and uploads the UI. Later deploys keep
+  the SSO settings without the flags, and `--sso-only --disable-sso` turns SSO off.
 
-  **Two prerequisites the deployment does not create for you**, both manual and both covered in
-  the guide: a Cognito hosted-UI **domain** on the user pool, and the **identity provider**
-  registered in that pool. If either is missing, no `sso` block is written to `aws-config.json`
-  and the UI falls back to email and password with no error. The generator tells you which one
-  is missing.
+  | Flag | Environment variable | Default | Purpose |
+  | --- | --- | --- | --- |
+  | `--sso-provider NAME` | `SSO_PROVIDER` | none | Name to register the identity provider under; the SSO button sends it |
+  | `--sso-issuer URL` | `SSO_ISSUER_URL` | none | The provider's OIDC issuer URL |
+  | `--sso-client-id ID` | `SSO_CLIENT_ID` | none | Client ID registered in the provider |
+  | `--sso-client-secret-name NAME` | `SSO_CLIENT_SECRET_NAME` | none | Secrets Manager secret (name or ARN) holding the client secret as a plain string |
+  | `--sso-scopes SCOPES` | `SSO_SCOPES` | `openid email profile` | Scopes requested from the provider |
+  | `--sso-label LABEL` | `SSO_LABEL` | `Sign in with SSO` | Text of the SSO button |
+  | `--disable-sso` | `SSO_DISABLE=true` | off | Removes the identity provider and the button |
+  | `--sso-only` | `SSO_ONLY=true` | off | Updates only the core stack, then rebuilds and uploads the UI |
 
-  > If you deployed the optional Quick MCP Gateway (Phase 13), the Cognito domain already exists
-  > — it creates one as a side effect. Both features share that single domain.
+  SSO turns on when the provider, issuer, client ID and secret name are given together; the
+  deploy stops when only some of them are given, or when the secret does not exist. Every SSO
+  user gets the same browser role as the demo user (`AuthenticatedRole`), so the provider's
+  access policy decides who can sign in.
 
-  Step-by-step for any OIDC provider: **[docs/SSO_SETUP_GUIDE.md](docs/SSO_SETUP_GUIDE.md)**
+  Step by step, with verification and troubleshooting: **[docs/SSO_SETUP_GUIDE.md](docs/SSO_SETUP_GUIDE.md)**
 
 ## Next Steps 
 

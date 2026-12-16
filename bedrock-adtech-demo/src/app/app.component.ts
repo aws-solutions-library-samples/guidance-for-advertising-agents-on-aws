@@ -10,6 +10,7 @@ import { environment } from '../environments/environment';
 import { AgentConfigService } from './services/agent-config.service';
 import { DemoTrackingService } from './services/demo-tracking.service';
 import { EnrichedAgent } from './models/application-models';
+import { isLoginPagePath } from './utils/sso-oauth';
 
 interface TabConfig {
   id: string;
@@ -149,10 +150,9 @@ export class AppComponent implements OnInit, OnDestroy {
       this.userDisplayName = this.getUserDisplayName(user);
 
       if (!user) {
-        // Mid-OAuth-callback there is no session yet, and the login component is
-        // exchanging the code. Redirecting to /login here would discard it.
-        const hasOAuthCode = window.location.search.includes('code=');
-        if (!hasOAuthCode) {
+        // The login page renders at both / and /login, and an SSO callback lands on /, so
+        // navigating to /login from there would recreate the page and drop the callback.
+        if (!isLoginPagePath(window.location.pathname)) {
           this.router.navigate(['/login']);
         }
         // Clear tabs when not authenticated

@@ -6,6 +6,7 @@ import { AgentDynamoDBService } from './agent-dynamodb.service';
 import { SessionManagerService } from './session-manager.service';
 import { NotifyDispatchService } from './notify-dispatch.service';
 import { TextUtils } from '../utils/text-utils';
+import { resolveAgentUserId } from '../utils/agent-user-id';
 import type { NodeJsClient, SdkStream, StreamingBlobPayloadOutputTypes } from "@smithy/types";
 import { BedrockAgentCoreControlClient, ListMemoriesCommand } from '@aws-sdk/client-bedrock-agentcore-control';
 // AWS SDK v3 imports
@@ -908,8 +909,8 @@ Example format:
 
       // Best-effort: use the real signed-in user id when available without
       // delaying/blocking dispatch on it.
-      getCurrentUser().then(currentUser => {
-        invocationPayload['user_id'] = currentUser?.signInDetails?.loginId || 'anonymous';
+      getCurrentUser().then(async currentUser => {
+        invocationPayload['user_id'] = await this.getAgentUserId(currentUser);
       }).catch(() => {
         // Non-fatal — 'anonymous' fallback already set above
       }).finally(() => {
@@ -919,6 +920,25 @@ Example format:
       // Never let notification construction affect the agent invocation.
       console.warn(`⚠️ Failed to build invocation notification payload for ${resolvedAgent.name}:`, error);
     }
+  }
+
+  /**
+   * User id for agent calls. An SSO user has no sign-in details, so the email is read
+   * from the ID token of the current session; see resolveAgentUserId for the order.
+   */
+  private async getAgentUserId(currentUser: any): Promise<string> {
+    let email: unknown;
+    try {
+      const session = await this.awsConfig.getCachedAuthSession();
+      email = session?.tokens?.idToken?.payload?.email;
+    } catch {
+      // No session to read: the sign-in details and the username still apply.
+    }
+    return resolveAgentUserId({
+      loginId: currentUser?.signInDetails?.loginId,
+      email: typeof email === 'string' ? email : undefined,
+      username: currentUser?.username,
+    });
   }
 
   // Generate session ID (delegates to session manager)
@@ -1052,7 +1072,7 @@ Example format:
       }
 
       const currentUser = await getCurrentUser();
-      const userId = currentUser.signInDetails?.loginId || 'anonymous';
+      const userId = await this.getAgentUserId(currentUser);
       const sessionId = this.sessionManager.getOrCreateSession().sessionId;
 
       console.log('🔄 Sending cache refresh request to backend...');
@@ -2800,7 +2820,7 @@ Example format:
       });
       // Get current user for the request
       const currentUser = await getCurrentUser();
-      const userId = currentUser.signInDetails?.loginId || 'anonymous';
+      const userId = await this.getAgentUserId(currentUser);
 
       console.log(`🤖 AgentCore Request Details:`, {
         agentName: resolvedAgent.name,

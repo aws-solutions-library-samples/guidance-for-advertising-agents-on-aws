@@ -71,11 +71,29 @@ DEPLOY_ADCP="${DEPLOY_ADCP:-}"
 # DEPLOY_AAMP: "true"/"false" decide outright; empty means ask in interactive mode and
 # skip otherwise.
 DEPLOY_QUICK_GATEWAY="${DEPLOY_QUICK_GATEWAY:-}"
-# Federated sign-in (SSO). SSO_PROVIDER is the identity provider name as registered in
-# the Cognito user pool. Empty means no SSO config is written and the UI shows only
-# email/password sign-in. See docs/SSO_SETUP_GUIDE.md.
+# Sign-in with SSO through an OIDC identity provider that the core stack registers in the
+# Cognito user pool. Giving all four of SSO_PROVIDER, SSO_ISSUER_URL, SSO_CLIENT_ID and
+# SSO_CLIENT_SECRET_NAME turns SSO on. Later runs without them keep the stack's SSO
+# settings, and SSO_DISABLE=true turns SSO off. See docs/SSO_SETUP_GUIDE.md.
 SSO_PROVIDER="${SSO_PROVIDER:-}"
-SSO_LABEL="${SSO_LABEL:-Sign in with SSO}"
+SSO_ISSUER_URL="${SSO_ISSUER_URL:-}"
+SSO_CLIENT_ID="${SSO_CLIENT_ID:-}"
+# Name or ARN of a Secrets Manager secret that holds the client secret as a plain string.
+# Only CloudFormation reads the value; this script checks that the secret exists.
+SSO_CLIENT_SECRET_NAME="${SSO_CLIENT_SECRET_NAME:-}"
+# Empty scopes or label mean "not given": a run that keeps SSO keeps the stack's value,
+# and a run that turns SSO on uses the default.
+SSO_SCOPES="${SSO_SCOPES:-}"
+SSO_LABEL="${SSO_LABEL:-}"
+SSO_DEFAULT_SCOPES="openid email profile"
+SSO_DEFAULT_LABEL="Sign in with SSO"
+SSO_DISABLE="${SSO_DISABLE:-false}"
+# true: update only the core stack's SSO settings, then rebuild and upload the UI.
+SSO_ONLY="${SSO_ONLY:-false}"
+# Set by prepare_sso_parameters: the core stack's SSO parameters, already quoted for the
+# eval in deploy_stack, and what the run does with SSO (on, off, keep or none).
+SSO_STACK_PARAMETERS=""
+SSO_MODE="none"
 CLEANUP_MODE=false
 # --cleanup-adcp: remove only the optional AdCP reference agents (Phase 9), leaving the rest of the
 # stack in place.
@@ -1396,12 +1414,407 @@ prompt_for_demo_email() {
     print_status "Demo user email: $DEMO_USER_EMAIL"
 }
 
+# =============================================================================
+# Sign-in with SSO. The core stack registers the OIDC identity provider and the
+# hosted UI domain from its Sso* parameters. These helpers decide those parameters
+# for a run and print what the identity provider needs.
+# =============================================================================
+
+# Stop on SSO inputs that cannot work together, before any AWS call.
+validate_sso_inputs() {
+    local given_count=0
+    local missing=""
+    if [ -n "$SSO_PROVIDER" ]; then given_count=$((given_count + 1)); else missing="$missing --sso-provider (SSO_PROVIDER)"; fi
+    if [ -n "$SSO_ISSUER_URL" ]; then given_count=$((given_count + 1)); else missing="$missing --sso-issuer (SSO_ISSUER_URL)"; fi
+    if [ -n "$SSO_CLIENT_ID" ]; then given_count=$((given_count + 1)); else missing="$missing --sso-client-id (SSO_CLIENT_ID)"; fi
+    if [ -n "$SSO_CLIENT_SECRET_NAME" ]; then given_count=$((given_count + 1)); else missing="$missing --sso-client-secret-name (SSO_CLIENT_SECRET_NAME)"; fi
+
+    if [ "$given_count" -gt 0 ] && [ "$given_count" -lt 4 ]; then
+        print_error "SSO needs all four of --sso-provider, --sso-issuer, --sso-client-id and --sso-client-secret-name."
+        print_error "Missing:${missing}"
+        exit 1
+    fi
+    if [ "$SSO_DISABLE" = true ] && [ "$given_count" -gt 0 ]; then
+        print_error "--disable-sso turns SSO off and cannot be combined with the other --sso-* settings."
+        exit 1
+    fi
+
+    # Values are double-quoted for the AWS CLI shorthand syntax, which has no way to
+    # carry these two characters inside a quoted value.
+    local entry setting value
+    for entry in "--sso-provider|$SSO_PROVIDER" "--sso-issuer|$SSO_ISSUER_URL" \
+        "--sso-client-id|$SSO_CLIENT_ID" "--sso-client-secret-name|$SSO_CLIENT_SECRET_NAME" \
+        "--sso-scopes|$SSO_SCOPES" "--sso-label|$SSO_LABEL"; do
+        setting="${entry%%|*}"
+        value="${entry#*|}"
+        case "$value" in
+            *\"*|*\\*)
+                print_error "$setting cannot contain a double quote or a backslash."
+                exit 1
+                ;;
+        esac
+    done
+
+    if [ "$SSO_ONLY" != true ] && [ "$RESUME_AT_STEP" -gt 2 ] 2>/dev/null; then
+        if [ "$given_count" -gt 0 ] || [ "$SSO_DISABLE" = true ] || [ -n "$SSO_SCOPES" ] || [ -n "$SSO_LABEL" ]; then
+            print_warning "The SSO settings change the core stack, which this run skips (it resumes at step $RESUME_AT_STEP)."
+            print_warning "Run with --sso-only to apply them."
+        fi
+    fi
+}
+
+# One --parameters entry for deploy_stack. deploy_stack runs its command through eval,
+# so the entry is shell-quoted, and the value is double-quoted for the AWS CLI
+# shorthand syntax so that spaces, commas and apostrophes survive.
+cfn_parameter() {
+    printf ' %q' "ParameterKey=$1,ParameterValue=\"$2\""
+}
+
+cfn_previous_parameter() {
+    printf ' %q' "ParameterKey=$1,UsePreviousValue=true"
+}
+
+# Confirm the client secret exists without reading it. Only CloudFormation reads the
+# value, through the dynamic reference in the core template.
+check_sso_secret() {
+    local check_output
+    if check_output=$(aws_cmd secretsmanager describe-secret --secret-id "$SSO_CLIENT_SECRET_NAME" \
+            --region "$AWS_REGION" --query 'Name' --output text 2>&1); then
+        print_status "SSO client secret found in Secrets Manager: $SSO_CLIENT_SECRET_NAME ($AWS_REGION)"
+        return 0
+    fi
+    if printf '%s' "$check_output" | grep -q "ResourceNotFoundException"; then
+        print_error "Secrets Manager secret '$SSO_CLIENT_SECRET_NAME' was not found in $AWS_REGION."
+        print_error "Store the identity provider's client secret in it first (docs/SSO_SETUP_GUIDE.md), or correct --sso-client-secret-name."
+    else
+        print_error "Could not check Secrets Manager secret '$SSO_CLIENT_SECRET_NAME' in $AWS_REGION: $check_output"
+    fi
+    exit 1
+}
+
+# Set POOL_DOMAIN_PREFIX to the user pool's prefix domain, or empty when it has none.
+# Returns 1 when the pool cannot be read, with the CLI's error in POOL_DOMAIN_ERROR.
+read_pool_domain_prefix() {
+    local user_pool_id="$1"
+    local output
+    POOL_DOMAIN_PREFIX=""
+    POOL_DOMAIN_ERROR=""
+    if ! output=$(aws_cmd cognito-idp describe-user-pool --user-pool-id "$user_pool_id" \
+            --region "$AWS_REGION" --query 'UserPool.Domain' --output text 2>&1); then
+        POOL_DOMAIN_ERROR="$output"
+        return 1
+    fi
+    if [ "$output" != "None" ]; then
+        POOL_DOMAIN_PREFIX="$output"
+    fi
+    return 0
+}
+
+# Set SSO_EXISTING_DOMAIN to the prefix of a hosted UI domain that the user pool
+# already has and the stack did not create (the Quick MCP Gateway phase can add one).
+# The stack then reuses it, since a pool holds only one prefix domain.
+resolve_sso_existing_domain() {
+    local stack_name="$1"
+    local user_pool_id resource_check
+    SSO_EXISTING_DOMAIN=""
+    user_pool_id=$(get_stack_output "$stack_name" "UserPoolId")
+    if [ -z "$user_pool_id" ] || [ "$user_pool_id" = "None" ]; then
+        return 0
+    fi
+    if ! read_pool_domain_prefix "$user_pool_id"; then
+        print_error "Could not read the hosted UI domain of user pool $user_pool_id: $POOL_DOMAIN_ERROR"
+        exit 1
+    fi
+    if [ -z "$POOL_DOMAIN_PREFIX" ]; then
+        return 0
+    fi
+    if resource_check=$(aws_cmd cloudformation describe-stack-resource --stack-name "$stack_name" \
+            --logical-resource-id SsoHostedUiDomain --region "$AWS_REGION" 2>&1); then
+        return 0
+    fi
+    # Only a definite "not in this stack" may hand the domain over: passing it while the
+    # stack owns it would make CloudFormation delete the domain.
+    if ! printf '%s' "$resource_check" | grep -q "does not exist"; then
+        print_error "Could not check whether $stack_name created the hosted UI domain: $resource_check"
+        exit 1
+    fi
+    SSO_EXISTING_DOMAIN="$POOL_DOMAIN_PREFIX"
+}
+
+# Decide what this run does with SSO (SSO_MODE) and build the core stack's SSO
+# parameters for deploy_stack (SSO_STACK_PARAMETERS):
+#   off   --disable-sso: every SSO parameter is cleared, so the stack removes SSO.
+#   on    all four SSO inputs: their values; scopes and label default when not given.
+#   keep  no inputs, on a stack that has the SSO parameters: they keep their values.
+#   none  no inputs, on a new stack or one deployed before SSO existed: SSO stays off.
+# An update that omits a parameter resets it to the template default, which is why
+# keep passes UsePreviousValue rather than nothing.
+prepare_sso_parameters() {
+    local stack_name="$1"
+    local stack_keys="" key kept_provider
+    SSO_STACK_PARAMETERS=""
+    SSO_MODE="none"
+
+    if stack_exists "$stack_name"; then
+        if ! stack_keys=$(aws_cmd cloudformation describe-stacks --stack-name "$stack_name" \
+                --region "$AWS_REGION" --query 'Stacks[0].Parameters[].ParameterKey' --output text 2>&1); then
+            print_error "Could not read the parameters of $stack_name: $stack_keys"
+            exit 1
+        fi
+        stack_keys=" $(printf '%s' "$stack_keys" | tr '\t\n' '  ') "
+    fi
+
+    if [ "$SSO_DISABLE" = true ]; then
+        SSO_MODE="off"
+        SSO_STACK_PARAMETERS="$(cfn_parameter SsoProviderName "")$(cfn_parameter SsoIssuerUrl "")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoClientId "")$(cfn_parameter SsoClientSecretName "")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoScopes "$SSO_DEFAULT_SCOPES")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoButtonLabel "$SSO_DEFAULT_LABEL")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoExistingDomain "")"
+        print_status "SSO: turning off. The stack removes its identity provider and the UI its SSO button."
+        return 0
+    fi
+
+    # validate_sso_inputs has checked that the provider comes with the other three.
+    if [ -n "$SSO_PROVIDER" ]; then
+        check_sso_secret
+        resolve_sso_existing_domain "$stack_name"
+        SSO_MODE="on"
+        SSO_STACK_PARAMETERS="$(cfn_parameter SsoProviderName "$SSO_PROVIDER")$(cfn_parameter SsoIssuerUrl "$SSO_ISSUER_URL")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoClientId "$SSO_CLIENT_ID")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoClientSecretName "$SSO_CLIENT_SECRET_NAME")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoScopes "${SSO_SCOPES:-$SSO_DEFAULT_SCOPES}")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoButtonLabel "${SSO_LABEL:-$SSO_DEFAULT_LABEL}")"
+        SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoExistingDomain "$SSO_EXISTING_DOMAIN")"
+        print_status "SSO: turning on with identity provider $SSO_PROVIDER (issuer $SSO_ISSUER_URL)"
+        if [ -n "$SSO_EXISTING_DOMAIN" ]; then
+            print_status "SSO: reusing the user pool's hosted UI domain $SSO_EXISTING_DOMAIN"
+        fi
+        return 0
+    fi
+
+    case "$stack_keys" in
+        *" SsoProviderName "*) ;;
+        *)
+            if [ -n "$SSO_SCOPES" ] || [ -n "$SSO_LABEL" ]; then
+                print_warning "SSO: --sso-scopes and --sso-label apply only while SSO is on; they are not used on this run."
+            fi
+            print_status "SSO: off. The values an identity provider needs are printed after the core stack deploys."
+            return 0
+            ;;
+    esac
+
+    SSO_MODE="keep"
+    # A failed read stops the run: treating SSO as off would clear SsoExistingDomain, and
+    # the stack would then try to create a second domain next to a reused one.
+    if ! kept_provider=$(aws_cmd cloudformation describe-stacks --stack-name "$stack_name" --region "$AWS_REGION" \
+            --query "Stacks[0].Parameters[?ParameterKey=='SsoProviderName'].ParameterValue" --output text 2>&1); then
+        print_error "Could not read the SSO settings of $stack_name: $kept_provider"
+        exit 1
+    fi
+    if [ "$kept_provider" = "None" ]; then
+        kept_provider=""
+    fi
+    if [ -n "$kept_provider" ]; then
+        resolve_sso_existing_domain "$stack_name"
+    else
+        SSO_EXISTING_DOMAIN=""
+    fi
+
+    for key in SsoProviderName SsoIssuerUrl SsoClientId SsoClientSecretName SsoScopes SsoButtonLabel; do
+        if [ "$key" = "SsoScopes" ] && [ -n "$SSO_SCOPES" ]; then
+            SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoScopes "$SSO_SCOPES")"
+        elif [ "$key" = "SsoButtonLabel" ] && [ -n "$SSO_LABEL" ]; then
+            SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoButtonLabel "$SSO_LABEL")"
+        else
+            # UsePreviousValue is rejected for a key the deployed template did not have;
+            # leaving that key out gives it the template default.
+            case "$stack_keys" in
+                *" $key "*) SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_previous_parameter "$key")" ;;
+            esac
+        fi
+    done
+    SSO_STACK_PARAMETERS="$SSO_STACK_PARAMETERS$(cfn_parameter SsoExistingDomain "$SSO_EXISTING_DOMAIN")"
+
+    if [ -n "$kept_provider" ]; then
+        print_status "SSO: keeping the stack's settings (on, identity provider $kept_provider)"
+    else
+        print_status "SSO: keeping the stack's settings (off)"
+    fi
+    return 0
+}
+
+# Say whether the hosted UI domain prefix the stack would create is free.
+sso_domain_availability() {
+    local domain_prefix="$1"
+    local owner
+    case "$domain_prefix" in
+        *aws*|*amazon*|*cognito*)
+            printf '%s' "not usable: Cognito rejects a domain prefix that contains aws, amazon or cognito"
+            return 0
+            ;;
+    esac
+    if ! owner=$(aws_cmd cognito-idp describe-user-pool-domain --domain "$domain_prefix" \
+            --region "$AWS_REGION" --query 'DomainDescription.UserPoolId' --output text 2>/dev/null); then
+        printf '%s' "availability unknown: the domain lookup failed"
+        return 0
+    fi
+    if [ -z "$owner" ] || [ "$owner" = "None" ]; then
+        printf '%s' "free; the stack creates it when SSO is turned on"
+    else
+        printf '%s' "taken by another user pool; the stack cannot create it"
+    fi
+}
+
+# Print what the identity provider's client registration needs: the user pool id, the
+# hosted UI domain and the redirect URI. Printed on deploys without SSO too, so the
+# client can be registered before SSO is turned on.
+print_sso_setup() {
+    local core_stack="${STACK_PREFIX}-infrastructure-core"
+    local user_pool_id hosted_ui_domain provider_name domain_prefix domain_note=""
+    user_pool_id=$(get_stack_output "$core_stack" "UserPoolId")
+    if [ -z "$user_pool_id" ] || [ "$user_pool_id" = "None" ]; then
+        print_warning "SSO setup: $core_stack has no user pool output"
+        return 0
+    fi
+    hosted_ui_domain=$(get_stack_output "$core_stack" "HostedUiDomain")
+    provider_name=$(get_stack_output "$core_stack" "SsoProviderName")
+
+    if [ -n "$hosted_ui_domain" ] && [ "$hosted_ui_domain" != "None" ]; then
+        domain_prefix="${hosted_ui_domain%%.*}"
+    elif ! read_pool_domain_prefix "$user_pool_id"; then
+        print_warning "SSO setup: could not read the hosted UI domain of user pool $user_pool_id: $POOL_DOMAIN_ERROR"
+        return 0
+    elif [ -n "$POOL_DOMAIN_PREFIX" ]; then
+        domain_prefix="$POOL_DOMAIN_PREFIX"
+        domain_note="the user pool's existing domain, which SSO reuses"
+    else
+        domain_prefix="${STACK_PREFIX}-${UNIQUE_ID}"
+        domain_note=$(sso_domain_availability "$domain_prefix")
+    fi
+
+    local domain_host="${domain_prefix}.auth.${AWS_REGION}.amazoncognito.com"
+    echo ""
+    print_status "SSO SETUP (values for the identity provider's client registration):"
+    print_status "  User pool ID:     $user_pool_id"
+    print_status "  Hosted UI domain: ${domain_host}${domain_note:+ ($domain_note)}"
+    print_status "  Redirect URI:     https://${domain_host}/oauth2/idpresponse"
+    if [ -n "$provider_name" ] && [ "$provider_name" != "None" ]; then
+        print_status "  SSO:              on, identity provider $provider_name"
+    else
+        print_status "  SSO:              off (docs/SSO_SETUP_GUIDE.md turns it on)"
+    fi
+    echo ""
+}
+
+# UsePreviousValue entries for the core stack's non-SSO parameters, limited to keys
+# that both the stack and the current template have, since CloudFormation rejects
+# UsePreviousValue for any other key.
+previous_non_sso_parameters() {
+    local stack_name="$1"
+    local template_file="$2"
+    local stack_keys template_keys key entries=""
+    stack_keys=$(aws_cmd cloudformation describe-stacks --stack-name "$stack_name" --region "$AWS_REGION" \
+        --query 'Stacks[0].Parameters[].ParameterKey' --output text 2>/dev/null) || return 1
+    template_keys=$(aws_cmd cloudformation validate-template --template-body "file://$template_file" \
+        --region "$AWS_REGION" --query 'Parameters[].ParameterKey' --output text 2>/dev/null) || return 1
+    template_keys=" $(printf '%s' "$template_keys" | tr '\t\n' '  ') "
+    for key in $stack_keys; do
+        case "$key" in
+            Sso*) continue ;;
+        esac
+        case "$template_keys" in
+            *" $key "*) entries="$entries$(cfn_previous_parameter "$key")" ;;
+        esac
+    done
+    printf '%s' "$entries"
+}
+
+# --sso-only: apply the SSO settings to a deployed stack. Only the core stack is
+# updated, every non-SSO parameter keeps its value, and Phase 11 then regenerates,
+# builds and uploads the UI. Phases 3 to 10, 12 and 13 do not run.
+run_sso_only() {
+    local core_stack="${STACK_PREFIX}-infrastructure-core"
+    local core_template_file="${PROJECT_ROOT}/cloudformation/infrastructure-core.yml"
+    local stack_status stack_unique_id keep_parameters ui_url
+
+    print_status "=========================================="
+    print_status "SSO SETTINGS UPDATE: $core_stack"
+    print_status "=========================================="
+    echo ""
+
+    stack_status=$(get_stack_status "$core_stack")
+    case "$stack_status" in
+        CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE|IMPORT_COMPLETE)
+            ;;
+        DOES_NOT_EXIST)
+            print_error "--sso-only needs the deployed core stack $core_stack in $AWS_REGION. Run a full deploy first."
+            exit 1
+            ;;
+        *)
+            print_error "--sso-only needs $core_stack in a completed state, and it is $stack_status."
+            exit 1
+            ;;
+    esac
+
+    # The stack's own UniqueId names the hosted UI domain and the UI config, so it wins
+    # over the .unique-id file.
+    stack_unique_id=$(aws_cmd cloudformation describe-stacks --stack-name "$core_stack" --region "$AWS_REGION" \
+        --query "Stacks[0].Parameters[?ParameterKey=='UniqueId'].ParameterValue" --output text 2>/dev/null || echo "")
+    if [ -z "$stack_unique_id" ] || [ "$stack_unique_id" = "None" ]; then
+        print_error "Could not read the UniqueId parameter of $core_stack"
+        exit 1
+    fi
+    if [ -n "$UNIQUE_ID" ] && [ "$UNIQUE_ID" != "$stack_unique_id" ]; then
+        print_error "--unique-id $UNIQUE_ID does not match $core_stack, which was deployed with $stack_unique_id"
+        exit 1
+    fi
+    UNIQUE_ID="$stack_unique_id"
+    print_status "Stack prefix: $STACK_PREFIX, unique ID: $UNIQUE_ID, region: $AWS_REGION"
+
+    prepare_sso_parameters "$core_stack"
+
+    if ! keep_parameters=$(previous_non_sso_parameters "$core_stack" "$core_template_file"); then
+        print_error "Could not read the parameters of $core_stack or of $core_template_file"
+        exit 1
+    fi
+
+    if [ "$INTERACTIVE_MODE" = true ]; then
+        printf "Update %s and rebuild the UI? (y/N): " "$core_stack"
+        read -r response
+        if [[ ! "$response" =~ ^[Yy]$ ]]; then
+            print_status "SSO settings update cancelled"
+            exit 0
+        fi
+    fi
+
+    if ! deploy_stack "$core_stack" "$core_template_file" "--parameters${keep_parameters}${SSO_STACK_PARAMETERS}"; then
+        print_error "Core infrastructure update failed"
+        exit 1
+    fi
+    print_sso_setup
+
+    # Phase 11 writes the stack's SSO outputs into aws-config.json and ships the UI.
+    ensure_global_configuration
+    generate_ui_config
+
+    echo ""
+    print_success "SSO settings applied and the UI rebuilt"
+    ui_url=$(get_stack_output "$core_stack" "UIUrl")
+    if [ -n "$ui_url" ] && [ "$ui_url" != "None" ]; then
+        print_status "  Demo URL: $ui_url"
+    fi
+}
 
 # Function to deploy infrastructure
 deploy_infrastructure() {
     print_step "Step 2: Deploying infrastructure..."
     
     prompt_for_demo_email
+
+    # Settle the SSO parameters first, so that a missing client secret stops the run
+    # before any bucket, package or stack is touched.
+    prepare_sso_parameters "${STACK_PREFIX}-infrastructure-core"
     
     # First, package and upload Lambda functions before infrastructure deployment
     print_status "Packaging and uploading Lambda functions..."
@@ -1531,6 +1944,8 @@ deploy_infrastructure() {
     # Add Lambda S3 parameters for core stack
     core_parameters="$core_parameters ParameterKey=AsyncImageProcessorS3Bucket,ParameterValue=$lambda_bucket"
     core_parameters="$core_parameters ParameterKey=CreateDemoUserS3Key,ParameterValue=lambda/create-demo-user.zip"
+    # SSO parameters from prepare_sso_parameters, already quoted for deploy_stack's eval
+    core_parameters="$core_parameters$SSO_STACK_PARAMETERS"
     
     if ! deploy_stack "$infrastructure_core_stack" "$core_template_file" "$core_parameters"; then
         print_error "Core infrastructure deployment failed"
@@ -1538,6 +1953,7 @@ deploy_infrastructure() {
     fi
     
     print_success "✅ Core infrastructure deployed successfully"
+    print_sso_setup
     
     # Deploy services infrastructure second
     print_status "Deploying services infrastructure (Lambda, DynamoDB)..."
@@ -3473,9 +3889,9 @@ generate_ui_config() {
     # Setup Python environment for UI config generation
     setup_python_environment
     
-    # ${VAR:+ --flag "$VAR"} appends the SSO flags only when set, so a deployment
-    # without SSO passes no SSO arguments at all.
-    if $PYTHON_CMD "$config_script" generate --prefix "${STACK_PREFIX}" --suffix "${UNIQUE_ID}" --region "${AWS_REGION}" --profile "${AWS_PROFILE}" --output "${CONFIG_FILE}"${SSO_PROVIDER:+ --sso-provider "${SSO_PROVIDER}"}${SSO_PROVIDER:+ --sso-label "${SSO_LABEL}"}; then
+    # The generator takes the sso block from the core stack's SSO outputs, so the UI
+    # follows the stack and needs no SSO arguments here.
+    if $PYTHON_CMD "$config_script" generate --prefix "${STACK_PREFIX}" --suffix "${UNIQUE_ID}" --region "${AWS_REGION}" --profile "${AWS_PROFILE}" --output "${CONFIG_FILE}"; then
         print_success "✅ UI configuration generated successfully"
     else
         print_warning "⚠️  Failed to generate UI configuration"
@@ -3754,10 +4170,9 @@ cleanup_ecosystem() {
 
 # Tear down the optional Quick MCP Gateway (Phase 13) and its Cognito resources.
 #
-# Does NOT delete the Cognito user pool domain. Phase 13 is the only thing that
-# creates that domain, but the UI's SSO sign-in reads the same one, so removing it
-# here would break federated login on a stack where SSO is configured. It goes with
-# the user pool when the CloudFormation stack is deleted.
+# Does NOT delete the Cognito user pool domain. With SSO on, the core stack uses the
+# domain the pool already has, so removing it here would break federated login. It
+# goes with the user pool when the CloudFormation stack is deleted.
 #
 # The a4a-mcp-handler Lambda and its role are CloudFormation-managed (Phase 2), so
 # they are removed by the infrastructure stack deletion, not here.
@@ -4944,9 +5359,33 @@ parse_args() {
                 SSO_PROVIDER="$2"
                 shift 2
                 ;;
+            --sso-issuer)
+                SSO_ISSUER_URL="$2"
+                shift 2
+                ;;
+            --sso-client-id)
+                SSO_CLIENT_ID="$2"
+                shift 2
+                ;;
+            --sso-client-secret-name)
+                SSO_CLIENT_SECRET_NAME="$2"
+                shift 2
+                ;;
+            --sso-scopes)
+                SSO_SCOPES="$2"
+                shift 2
+                ;;
             --sso-label)
                 SSO_LABEL="$2"
                 shift 2
+                ;;
+            --disable-sso)
+                SSO_DISABLE=true
+                shift
+                ;;
+            --sso-only)
+                SSO_ONLY=true
+                shift
                 ;;
             --non-interactive)
                 INTERACTIVE_MODE=false
@@ -4997,10 +5436,24 @@ show_usage() {
     echo "  --skip-adcp              Skip the optional AdCP agents (Phase 9) without prompting"
     echo "  --deploy-quick-gateway   Deploy the optional Quick MCP Gateway (Phase 13) without prompting"
     echo "  --skip-quick-gateway     Skip the optional Quick MCP Gateway (Phase 13) without prompting"
-    echo "  --sso-provider NAME      Identity provider name as registered in the Cognito user pool"
-    echo "                           (e.g. 'MyCompanySSO'). Enables the SSO button in the UI."
-    echo "                           Requires a hosted-UI domain — see docs/SSO_SETUP_GUIDE.md"
-    echo "  --sso-label LABEL        Label for the SSO button (default: 'Sign in with SSO')"
+    echo "  --sso-provider NAME      Name to register the OIDC identity provider under in the user pool;"
+    echo "                           the SSO button sends it. Env: SSO_PROVIDER. Default: none"
+    echo "  --sso-issuer URL         Issuer URL of the identity provider (https://...)."
+    echo "                           Env: SSO_ISSUER_URL. Default: none"
+    echo "  --sso-client-id ID       Client ID registered with the identity provider."
+    echo "                           Env: SSO_CLIENT_ID. Default: none"
+    echo "  --sso-client-secret-name NAME"
+    echo "                           Secrets Manager secret (name or ARN) that holds the client secret"
+    echo "                           as a plain string. Env: SSO_CLIENT_SECRET_NAME. Default: none"
+    echo "  --sso-scopes SCOPES      Scopes requested from the identity provider. Env: SSO_SCOPES."
+    echo "                           Default: 'openid email profile'"
+    echo "  --sso-label LABEL        Label of the SSO button. Env: SSO_LABEL. Default: 'Sign in with SSO'"
+    echo "  --disable-sso            Remove the identity provider and the SSO button. Env: SSO_DISABLE=true"
+    echo "  --sso-only               Apply the SSO settings to an existing deployment: update only the"
+    echo "                           core stack, then rebuild and upload the UI. Env: SSO_ONLY=true"
+    echo "                           SSO turns on when the provider, issuer, client ID and secret name"
+    echo "                           are all given; later runs without them keep the stack's SSO"
+    echo "                           settings. See docs/SSO_SETUP_GUIDE.md"
     echo "  --non-interactive        Disable interactive prompts"
     echo "  --skip-confirmations     Skip all update confirmations (implies --non-interactive)"
     echo "  --cleanup                Run cleanup mode to delete all resources"
@@ -5018,6 +5471,9 @@ show_usage() {
     echo "  $0 --resume-at 8 --deploy-aamp       # Deploy just the optional AAMP agents (then AgentCore + UI + warmup)"
     echo "  $0 --resume-at 9 --deploy-adcp       # Deploy just the optional AdCP agents (then AgentCore + UI + warmup)"
     echo "  $0 --resume-at 13 --deploy-quick-gateway # Deploy just the optional Quick MCP Gateway"
+    echo "  $0 --sso-only --sso-provider ExampleIdP --sso-issuer https://idp.example.com \\"
+    echo "     --sso-client-id <client-id> --sso-client-secret-name <secret-name>  # Turn SSO on"
+    echo "  $0 --sso-only --disable-sso          # Turn SSO off"
     echo "  $0 --cleanup                         # Delete all resources"
     echo "  $0 --cleanup --unique-id abc123      # Delete resources with specific unique ID"
     echo "  $0 --cleanup-adcp --stack-prefix a4a --unique-id vn39cj  # Remove just the AdCP agents of that stack"
@@ -6144,6 +6600,7 @@ prompt_and_deploy_external_agents() {
 main() {
     # Parse command line arguments first
     parse_args "$@"
+    validate_sso_inputs
 
     # boto3 reads AWS_DEFAULT_REGION, not AWS_REGION. Without it, a host with no
     # region in ~/.aws/config (the workshop IDE instance) sends boto3 children to
@@ -6211,6 +6668,12 @@ main() {
         echo ""
         cleanup_adcp_agents
         return $?
+    fi
+
+    # SSO-only: the core stack's SSO settings and the UI, nothing else.
+    if [ "$SSO_ONLY" = true ]; then
+        run_sso_only
+        return 0
     fi
     
     print_status "=========================================="
@@ -6489,6 +6952,7 @@ except:
     fi
     
     print_status "  Unique ID: $UNIQUE_ID"
+    print_sso_setup
     
     print_status "📚 NEXT STEPS:"
     print_status "  1. Test AgentCore agents through the deployed UI or API calls"

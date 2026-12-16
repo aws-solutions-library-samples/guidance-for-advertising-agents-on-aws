@@ -2,6 +2,15 @@ import { Component, OnInit } from '@angular/core';
 import { Router } from '@angular/router';
 import { AwsConfigService } from '../../services/aws-config.service';
 import { SsoConfig } from '../../models/application-models';
+import {
+  buildAuthorizeUrl,
+  buildTokenRequestBody,
+  buildTokenUrl,
+  createPendingSignIn,
+  readSsoCallback,
+  savePendingSignIn,
+  takePendingSignIn
+} from '../../utils/sso-oauth';
 
 @Component({
   selector: 'app-login',
@@ -36,13 +45,13 @@ export class LoginComponent implements OnInit {
   ngOnInit() {
     this.loadSsoConfig();
 
-    // Returning from the identity provider: the authorization code is in the query
-    // string. Handle it instead of the already-authenticated check below, because
-    // there is no session yet.
+    // Returning from the identity provider: the authorization code, or the error the
+    // provider or the user pool sent, is in the query string. Handle it instead of the
+    // already-authenticated check below, because there is no session yet.
     const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.has('code')) {
+    if (urlParams.has('code') || urlParams.has('error')) {
       this.isLoading = true;
-      this.waitForConfigThenHandleCallback(urlParams.get('code')!);
+      this.waitForConfigThenHandleCallback(window.location.search);
       return;
     }
 
@@ -79,7 +88,17 @@ export class LoginComponent implements OnInit {
     return null;
   }
 
-  private async waitForConfigThenHandleCallback(code: string): Promise<void> {
+  private async waitForConfigThenHandleCallback(search: string): Promise<void> {
+    // Take the pending sign-in first so it is used at most once, and clear the code or
+    // error from the address bar so a refresh cannot replay it.
+    const callback = readSsoCallback(search, takePendingSignIn(sessionStorage));
+    window.history.replaceState({}, '', '/');
+    if (!callback.ok) {
+      this.error = callback.error;
+      this.isLoading = false;
+      return;
+    }
+
     const sso = await this.waitForSsoConfig();
     if (!sso?.cognitoDomain) {
       // Distinguish the two failures: config never loaded, versus loaded without SSO.
@@ -89,30 +108,39 @@ export class LoginComponent implements OnInit {
       this.isLoading = false;
       return;
     }
-    this.handleOAuthCallback(code, sso);
+    this.handleOAuthCallback(callback.code, callback.codeVerifier, sso);
   }
 
   async signInWithSSO(): Promise<void> {
-    const config = this.awsConfig.getConfig();
-    if (!this.ssoConfig || !config) {
+    const clientId = this.awsConfig.getConfig()?.aws?.cognito?.userPoolWebClientId;
+    if (!this.ssoConfig || !clientId) {
       return;
     }
 
     this.isLoading = true;
     this.error = '';
 
-    const clientId = config.aws?.cognito?.userPoolWebClientId;
-    const redirectUri = encodeURIComponent(window.location.origin + '/');
-    const url =
-      `https://${this.ssoConfig.cognitoDomain}/oauth2/authorize` +
-      `?response_type=code&client_id=${clientId}` +
-      `&redirect_uri=${redirectUri}` +
-      `&identity_provider=${encodeURIComponent(this.ssoConfig.providerName)}` +
-      `&scope=openid+email+profile`;
-    window.location.href = url;
+    try {
+      // PKCE and state: the verifier and the state stay in this tab's sessionStorage,
+      // and the callback accepts only a response that carries the same state.
+      const { pending, codeChallenge } = await createPendingSignIn();
+      savePendingSignIn(sessionStorage, pending);
+      window.location.href = buildAuthorizeUrl({
+        cognitoDomain: this.ssoConfig.cognitoDomain,
+        clientId,
+        redirectUri: window.location.origin + '/',
+        identityProvider: this.ssoConfig.providerName,
+        state: pending.state,
+        codeChallenge,
+      });
+    } catch (error: any) {
+      console.error('SSO sign-in could not start:', error?.name || 'unknown error');
+      this.error = 'Sign-in with SSO could not start. Please try again.';
+      this.isLoading = false;
+    }
   }
 
-  private async handleOAuthCallback(code: string, sso: SsoConfig): Promise<void> {
+  private async handleOAuthCallback(code: string, codeVerifier: string, sso: SsoConfig): Promise<void> {
     try {
       const config = this.awsConfig.getConfig();
       const clientId = config?.aws?.cognito?.userPoolWebClientId;
@@ -123,15 +151,10 @@ export class LoginComponent implements OnInit {
       }
       const redirectUri = window.location.origin + '/';
 
-      const response = await fetch(`https://${sso.cognitoDomain}/oauth2/token`, {
+      const response = await fetch(buildTokenUrl(sso.cognitoDomain), {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'authorization_code',
-          client_id: clientId,
-          code: code,
-          redirect_uri: redirectUri,
-        }),
+        body: buildTokenRequestBody({ clientId, code, redirectUri, codeVerifier }),
       });
 
       if (!response.ok) {
@@ -162,9 +185,7 @@ export class LoginComponent implements OnInit {
         localStorage.setItem(`${keyPrefix}.${username}.refreshToken`, tokens.refresh_token);
       }
 
-      // Drop the code from the URL so a refresh cannot replay it, then reload so
-      // Amplify reads the stored tokens.
-      window.history.replaceState({}, '', '/');
+      // The code is already gone from the URL; reload so Amplify reads the stored tokens.
       window.location.reload();
     } catch (error: any) {
       console.error('SSO callback error:', error?.name || 'unknown error');
