@@ -6,12 +6,14 @@ import { BehaviorSubject } from 'rxjs';
 import { Amplify } from 'aws-amplify';
 import { signIn, signOut, getCurrentUser, updatePassword, confirmSignIn } from 'aws-amplify/auth';
 import { fetchAuthSession } from 'aws-amplify/auth';
+import type { AuthUser } from 'aws-amplify/auth';
 
 // AWS SDK imports for AppConfig
 import { AppConfigClient, CreateHostedConfigurationVersionCommand, StartDeploymentCommand, ListDeploymentsCommand, GetDeploymentCommand, GetApplicationCommand, GetEnvironmentCommand, GetConfigurationProfileCommand } from '@aws-sdk/client-appconfig';
 import { AppConfigDataClient, StartConfigurationSessionCommand, GetLatestConfigurationCommand } from '@aws-sdk/client-appconfigdata';
 import { BedrockAgentClient, ListKnowledgeBasesCommand } from '@aws-sdk/client-bedrock-agent';
 import { AgentsConfiguration, AwsConfig, CacheEntry, AgentConfig, AppConfigSettings, KnowledgeBaseInfo } from '../models/application-models';
+import { withLoginId } from '../utils/signed-in-user';
 
 @Injectable({
   providedIn: 'root'
@@ -562,13 +564,33 @@ export class AwsConfigService implements OnInit {
 
   private async checkAuthState(): Promise<any> {
     try {
-      const user = await getCurrentUser();
+      const user = await this.getSignedInUser();
       this.userSubject.next(user);
       return user;
     } catch (error) {
       this.userSubject.next(null);
       return null;
     }
+  }
+
+  /**
+   * Amplify's current user with `signInDetails.loginId` set. A hosted UI sign-in leaves it
+   * empty, so it comes from the ID token's email, else the username (see withLoginId).
+   */
+  private async getSignedInUser(): Promise<AuthUser | null> {
+    const user = await getCurrentUser();
+    if (user.signInDetails?.loginId) {
+      return user;
+    }
+    let idTokenPayload: Record<string, unknown> | null = null;
+    try {
+      const session = await this.getCachedAuthSession();
+      idTokenPayload = session?.tokens?.idToken?.payload ?? null;
+    } catch (error) {
+      // The username still names the user when the session cannot be read.
+      console.warn('Could not read the ID token for the signed-in user name:', error);
+    }
+    return withLoginId(user, idTokenPayload);
   }
 
   /**
@@ -1403,7 +1425,7 @@ export class AwsConfigService implements OnInit {
       this.invalidateAuthSessionCache();
 
       // Get the user after successful sign in
-      const user = await getCurrentUser();
+      const user = await this.getSignedInUser();
       this.userSubject.next(user);
       
       // Load AgentCore agents from SSM now that user is authenticated
@@ -1463,7 +1485,7 @@ export class AwsConfigService implements OnInit {
       this.invalidateAuthSessionCache();
 
       // Get the user after successful password change
-      const user = await getCurrentUser();
+      const user = await this.getSignedInUser();
       this.userSubject.next(user);
       
       // Load AgentCore agents from SSM now that user is authenticated

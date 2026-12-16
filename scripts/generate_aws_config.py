@@ -2,7 +2,8 @@
 """
 Generate AWS Config Script
 This script generates the UI's aws-config.json file from deployed CloudFormation stacks
-and agent configurations.
+and agent configurations. The sso block comes from the core stack's SSO outputs, so
+the stack is the one source of the SSO settings.
 """
 
 import json
@@ -539,34 +540,34 @@ def get_memory_record_id(stack_prefix, unique_id):
     return None
 
 
-def get_cognito_domain(stack_prefix, unique_id, region, profile):
-    """Return the Cognito user pool's hosted-UI domain prefix, or None.
+DEFAULT_SSO_LABEL = "Sign in with SSO"
 
-    Nothing in this repo creates the domain — it is a manual operator step, or a
-    side effect of the optional Quick MCP Gateway phase. Returning None when it is
-    absent is the accurate answer, and the caller skips SSO config rather than
-    emitting a domain that does not resolve.
+# Core-stack outputs that describe SSO. The stack emits them only when it registers
+# an identity provider.
+SSO_STACK_OUTPUTS = ("HostedUiDomain", "SsoProviderName", "SsoButtonLabel")
+
+
+def build_sso_block(outputs):
+    """Return the UI's sso block from core-stack outputs, or None when SSO is off.
+
+    ``outputs`` maps output keys to values, with missing outputs absent or None.
+    The block needs both the hosted UI domain and the provider name: the UI builds
+    its authorize and token URLs from the domain and sends the provider name as
+    ``identity_provider``.
     """
-    try:
-        import boto3
-
-        session = (
-            boto3.Session(profile_name=profile, region_name=region)
-            if profile
-            else boto3.Session(region_name=region)
-        )
-        cognito_client = session.client("cognito-idp")
-
-        pool_name = f"{stack_prefix}-users-{unique_id}"
-        response = cognito_client.list_user_pools(MaxResults=60)
-        for pool in response.get("UserPools", []):
-            if pool["Name"] == pool_name:
-                pool_details = cognito_client.describe_user_pool(UserPoolId=pool["Id"])
-                # Either a non-empty domain or None. Never a partially built value.
-                return pool_details["UserPool"].get("Domain") or None
-    except Exception as e:
-        print(f"    ⚠️  Could not look up Cognito domain: {e}")
-    return None
+    outputs = outputs or {}
+    domain = outputs.get("HostedUiDomain")
+    provider_name = outputs.get("SsoProviderName")
+    if not domain or not provider_name:
+        return None
+    return {
+        "enabled": True,
+        "providerName": provider_name,
+        "label": outputs.get("SsoButtonLabel") or DEFAULT_SSO_LABEL,
+        # Full host, not the prefix: the login component and Amplify use this value
+        # directly as the OAuth domain.
+        "cognitoDomain": domain,
+    }
 
 
 def get_agentcore_runtime_arns(region, profile):
@@ -917,8 +918,6 @@ def generate_aws_config(
     region,
     profile,
     output_file,
-    sso_provider=None,
-    sso_label="Sign in with SSO",
 ):
     """Generate the AWS config file"""
     infrastructure_config = get_infrastructure_config(
@@ -1086,32 +1085,22 @@ def generate_aws_config(
     if "cognito" in infrastructure_config:
         aws_config["aws"]["cognito"] = infrastructure_config["cognito"]
 
-    # Federated sign-in. Emitted only when a provider was named AND the user pool
-    # actually has a hosted-UI domain, because the UI builds its authorize and token
-    # URLs from that domain. Writing the block without one would render an SSO button
-    # that cannot work.
-    if sso_provider:
-        cognito_domain = get_cognito_domain(
-            stack_prefix, unique_id or stack_suffix, region, profile
+    # Federated sign-in, written only when the core stack has SSO on. Without the
+    # block the login page shows no SSO button and Amplify gets no oauth section.
+    core_stack_name = f"{stack_prefix}-infrastructure-core"
+    sso_outputs = {
+        key: get_stack_output(core_stack_name, key, region, profile)
+        for key in SSO_STACK_OUTPUTS
+    }
+    sso_block = build_sso_block(sso_outputs)
+    if sso_block:
+        aws_config["sso"] = sso_block
+        print(
+            f"    SSO is on: provider={sso_block['providerName']}, "
+            f"domain={sso_block['cognitoDomain']}"
         )
-        if cognito_domain:
-            aws_config["sso"] = {
-                "enabled": True,
-                "providerName": sso_provider,
-                "label": sso_label,
-                # Full host, not the prefix — both the login component and Amplify
-                # use this value directly as the OAuth domain.
-                "cognitoDomain": f"{cognito_domain}.auth.{region}.amazoncognito.com",
-            }
-            print(
-                f"    ✅ SSO configured: provider={sso_provider}, domain={cognito_domain}"
-            )
-        else:
-            print(
-                f"    ⚠️  --sso-provider '{sso_provider}' was given but the user pool has no "
-                "hosted-UI domain, so no SSO config was written. Create the domain "
-                "(see docs/SSO_SETUP_GUIDE.md) and re-run."
-            )
+    else:
+        print(f"    SSO is off: {core_stack_name} has no SSO identity provider")
 
     # Write to the output file
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
@@ -1136,7 +1125,11 @@ def main():
 
     # Generate command
     generate_parser = subparsers.add_parser(
-        "generate", help="Generate AWS config from deployed stacks"
+        "generate",
+        help=(
+            "Generate AWS config from deployed stacks. The sso block follows the core "
+            "stack's SSO settings (scripts/deploy-ecosystem.sh --sso-* flags)."
+        ),
     )
     generate_parser.add_argument(
         "--prefix", required=True, help="Stack prefix (e.g., 'sim', 'tst1')"
@@ -1154,20 +1147,6 @@ def main():
         "--output",
         default="bedrock-adtech-demo/src/assets/aws-config.json",
         help="Output file path (default: bedrock-adtech-demo/src/assets/aws-config.json)",
-    )
-    generate_parser.add_argument(
-        "--sso-provider",
-        default=None,
-        help=(
-            "Identity provider name as registered in the Cognito user pool "
-            "(e.g. 'MyCompanySSO'). Enables the SSO button in the UI. Requires the "
-            "user pool to have a hosted-UI domain — see docs/SSO_SETUP_GUIDE.md"
-        ),
-    )
-    generate_parser.add_argument(
-        "--sso-label",
-        default="Sign in with SSO",
-        help="Label for the SSO button in the UI (default: 'Sign in with SSO')",
     )
 
     # Validate command
@@ -1219,8 +1198,6 @@ def main():
                 region=region,
                 profile=profile,
                 output_file=output_file,
-                sso_provider=args.sso_provider,
-                sso_label=args.sso_label,
             )
 
             print(f"\n✅ AWS config generated successfully!")

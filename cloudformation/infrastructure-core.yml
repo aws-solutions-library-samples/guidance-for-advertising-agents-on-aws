@@ -41,8 +41,60 @@ Parameters:
     Description: S3 key for the create demo user Lambda code
     Default: "lambda/create-demo-user.zip"
 
+  # Sign-in with SSO through an OpenID Connect (OIDC) identity provider. SSO is on only
+  # when SsoProviderName, SsoIssuerUrl, SsoClientId and SsoClientSecretName are all set.
+  SsoProviderName:
+    Type: String
+    Default: ""
+    Description: Name of the OIDC identity provider in the user pool, also sent by the SSO button as identity_provider. Leave empty for no SSO.
+    AllowedPattern: "^$|^[A-Za-z0-9][A-Za-z0-9-]{1,31}$"
+    ConstraintDescription: Must be empty, or 2-32 letters, digits and hyphens that start with a letter or digit.
+
+  SsoIssuerUrl:
+    Type: String
+    Default: ""
+    Description: Issuer URL of the OIDC identity provider. Cognito reads the provider's endpoints from its discovery document.
+    AllowedPattern: "^$|^https://.+$"
+    ConstraintDescription: Must be empty or an https:// URL.
+
+  SsoClientId:
+    Type: String
+    Default: ""
+    Description: Client ID of the app registered with the identity provider for this user pool.
+
+  SsoClientSecretName:
+    Type: String
+    Default: ""
+    Description: Name or ARN of the Secrets Manager secret that holds the client secret as a plain string. CloudFormation reads it at deploy time.
+
+  SsoScopes:
+    Type: String
+    Default: "openid email profile"
+    Description: Space-separated scopes Cognito requests from the identity provider.
+
+  SsoButtonLabel:
+    Type: String
+    Default: "Sign in with SSO"
+    Description: Label of the SSO button on the login page.
+
+  SsoExistingDomain:
+    Type: String
+    Default: ""
+    Description: Prefix of a hosted UI domain the user pool already has and this stack did not create. The deploy script sets it. When it is set, the stack creates no domain.
+    AllowedPattern: "^$|^[a-z0-9][a-z0-9-]{0,62}$"
+    ConstraintDescription: Must be empty or a Cognito domain prefix (lowercase letters, digits and hyphens).
+
 Conditions:
   IsUsEast1: !Equals [!Ref "AWS::Region", "us-east-1"]
+  SsoEnabled: !And
+    - !Not [!Equals [!Ref SsoProviderName, ""]]
+    - !Not [!Equals [!Ref SsoIssuerUrl, ""]]
+    - !Not [!Equals [!Ref SsoClientId, ""]]
+    - !Not [!Equals [!Ref SsoClientSecretName, ""]]
+  # A domain the pool already has, such as one the Quick MCP Gateway phase created, is reused.
+  CreateSsoDomain: !And
+    - !Condition SsoEnabled
+    - !Equals [!Ref SsoExistingDomain, ""]
 
 Resources:
   # S3 Bucket for synthetic data
@@ -272,23 +324,64 @@ Resources:
       AdminCreateUserConfig:
         AllowAdminCreateUserOnly: true
 
+  # OIDC identity provider for SSO. The endpoints come from the issuer's discovery
+  # document, and the client secret is read from Secrets Manager at deploy time.
+  SsoIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: SsoEnabled
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: !Ref SsoProviderName
+      ProviderType: OIDC
+      ProviderDetails:
+        client_id: !Ref SsoClientId
+        client_secret: !Sub "{{resolve:secretsmanager:${SsoClientSecretName}:SecretString}}"
+        oidc_issuer: !Ref SsoIssuerUrl
+        authorize_scopes: !Ref SsoScopes
+        attributes_request_method: GET
+      AttributeMapping:
+        email: email
+        username: sub
+
+  # Hosted UI domain that the SSO button and the token exchange use.
+  SsoHostedUiDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Condition: CreateSsoDomain
+    Properties:
+      Domain: !Sub "${StackPrefix}-${UniqueId}"
+      UserPoolId: !Ref UserPool
+
   UserPoolClient:
     Type: AWS::Cognito::UserPoolClient
     Properties:
       UserPoolId: !Ref UserPool
       ClientName: !Sub "${StackPrefix}-client-${UniqueId}"
       GenerateSecret: false
-      SupportedIdentityProviders:
-        - COGNITO
+      SupportedIdentityProviders: !If
+        - SsoEnabled
+        - - COGNITO
+          - !Ref SsoIdentityProvider
+        - - COGNITO
+      # The UI sends <origin>/ as the redirect URI. Both forms of each URL are listed
+      # because Cognito matches redirect URIs exactly.
       CallbackURLs:
         - http://localhost:4200
+        - http://localhost:4200/
         - https://localhost:4200
+        - https://localhost:4200/
+        - !Sub "https://${UICloudFrontDistribution.DomainName}"
+        - !Sub "https://${UICloudFrontDistribution.DomainName}/"
       LogoutURLs:
         - http://localhost:4200
+        - http://localhost:4200/
         - https://localhost:4200
+        - https://localhost:4200/
+        - !Sub "https://${UICloudFrontDistribution.DomainName}"
+        - !Sub "https://${UICloudFrontDistribution.DomainName}/"
+      # Authorization code only: the UI exchanges the code with PKCE, and the implicit
+      # flow would hand tokens to the browser in the URL.
       AllowedOAuthFlows:
         - code
-        - implicit
       AllowedOAuthScopes:
         - email
         - openid
@@ -866,6 +959,33 @@ Outputs:
     Value: !GetAtt CreateDemoUserCustomResource.TemporaryPassword
     Export:
       Name: !Sub "${StackPrefix}-DemoUserPassword-${UniqueId}"
+
+  # SSO Outputs, read by scripts/generate_aws_config.py for the UI's sso block
+  HostedUiDomain:
+    Condition: SsoEnabled
+    Description: "Hosted UI domain of the user pool that SSO sign-in uses"
+    Value: !If
+      - CreateSsoDomain
+      - !Sub "${SsoHostedUiDomain}.auth.${AWS::Region}.amazoncognito.com"
+      - !Sub "${SsoExistingDomain}.auth.${AWS::Region}.amazoncognito.com"
+
+  SsoProviderName:
+    Condition: SsoEnabled
+    Description: "Name of the OIDC identity provider in the user pool"
+    Value: !Ref SsoIdentityProvider
+
+  SsoButtonLabel:
+    Condition: SsoEnabled
+    Description: "Label of the SSO button on the login page"
+    Value: !Ref SsoButtonLabel
+
+  SsoRedirectUri:
+    Condition: SsoEnabled
+    Description: "Redirect URI to register with the identity provider"
+    Value: !If
+      - CreateSsoDomain
+      - !Sub "https://${SsoHostedUiDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse"
+      - !Sub "https://${SsoExistingDomain}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse"
 
   # UI Hosting Outputs
   UIBucketName:
